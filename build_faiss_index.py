@@ -13,7 +13,7 @@ BASE_URL = "https://ai-for-finance-hack.up.railway.app/"
 MODEL_NAME = "text-embedding-3-large"
 
 
-def split_markdown(md_text, max_chars=1000, overlap=200):
+def split_markdown(md_text, max_chars=750, overlap=150):
     """Разделяет markdown по заголовкам и длине"""
     blocks = re.split(r'(?m)^(\#{1,6}\s.+)$', md_text)
     sections = []
@@ -37,7 +37,12 @@ def build_rich_text(annotation, tags, text):
     except Exception:
         tags_list = [tags]
     tags_str = ", ".join(map(str, tags_list))
-    return f"[АННОТАЦИЯ]: {annotation}\n[ТЭГИ]: {tags_str}\n\n{text}"
+    return (
+        f"Document context:\n"
+        f"Annotation: {annotation}\n"
+        f"Tags: {tags_str}\n"
+        f"Content:\n{text}"
+    )
 
 
 def embed_texts_online(texts, model=MODEL_NAME, batch_size=100):
@@ -52,7 +57,7 @@ def embed_texts_online(texts, model=MODEL_NAME, batch_size=100):
     return np.vstack(embeddings)
 
 
-def embed_texts_offline(texts, model_name="sentence-transformers/all-MiniLM-L6-v2", batch_size=100):
+def embed_texts_offline(texts, model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", batch_size=100):
     """Генерация эмбеддингов через локальную модель SentenceTransformer"""
     model = SentenceTransformer(model_name)
     embeddings = []
@@ -75,14 +80,29 @@ def build_faiss_index(embeddings, meta, index_path="faiss.index", meta_path="fai
     print(f"FAISS индекс сохранён: {index_path}")
     print(f"Метаданные сохранены: {meta_path}")
 
+def search_faiss_online(query, k=5): 
+    index = faiss.read_index("faiss.index") 
+    with open("faiss_meta.pkl", "rb") as f: meta = pickle.load(f) 
+    client = OpenAI(api_key=EMBEDDER_API_KEY, base_url=BASE_URL) 
+    q_emb = client.embeddings.create(model=MODEL_NAME, input=[query]).data[0].embedding 
+    q_emb = np.array(q_emb, dtype=np.float32).reshape(1, -1) 
+    faiss.normalize_L2(q_emb) 
+    D, I = index.search(q_emb, k) 
+    results = [] 
+    for idx, score in zip(I[0], D[0]): 
+        item = meta[idx] 
+        item["_score"] = float(score) 
+        results.append(item)
+    return results
 
 def search_faiss_offline(query, k=5):
     """Простой поиск в FAISS: кодируем запрос локально и ищем похожие тексты"""
     index = faiss.read_index("faiss.index")
     with open("faiss_meta.pkl", "rb") as f:
         meta = pickle.load(f)
-    model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+    model = SentenceTransformer("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
     query_emb = model.encode([query], convert_to_numpy=True, normalize_embeddings=True).astype("float32")
+    faiss.normalize_L2(query_emb)
     D, I = index.search(query_emb, k)
     results = []
     for idx, score in zip(I[0], D[0]):
@@ -118,7 +138,13 @@ if __name__ == "__main__":
     texts = [c["text"] for c in all_chunks]
     embeddings = embed_texts_offline(texts)
     build_faiss_index(embeddings, all_chunks)
+    
+    query = "Как просрочка по «беспроцентному» займу скажется на переплате/ПСК?"
 
-    res = search_faiss_offline("Как просрочка по «беспроцентному» займу скажется на переплате/ПСК?", k=3)
+    res = search_faiss_offline(f"Вопрос по финансам и банкингу: {query}", k=3)
+    unique = {}
     for r in res:
-        print(f"ID: {r['id']}, Заголовок: {r['title']}, Балл сходства: {r['_score']:.4f}")
+        if r["id"] not in unique:
+            unique[r["id"]] = r
+    top_docs = list(unique.values())[:3]
+    print(top_docs)
